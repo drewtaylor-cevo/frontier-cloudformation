@@ -1,0 +1,74 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Deploys the AWSApplicationMigrationConnectorSharingRole to member accounts,
+  enabling cross-account MGN connector sharing with the designated operations account.
+  This template can be deployed standalone or via a StackSet from the Management Account.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Account Configuration
+        Parameters:
+          - OperationsAccountId
+      - Label:
+          default: Environment Configuration
+        Parameters:
+          - Environment
+    ParameterLabels:
+      OperationsAccountId:
+        default: Operations Account ID
+      Environment:
+        default: Environment Name
+
+Parameters:
+  OperationsAccountId:
+    Type: String
+    Description: The 12-digit AWS account ID of the operations account designated as the MGN Delegated Administrator
+    AllowedPattern: '^\d{12}$'
+    ConstraintDescription: Must be a 12-digit AWS account ID
+
+  Environment:
+    Type: String
+    Description: Environment tag value applied to all resources
+    Default: Production
+    AllowedValues:
+      - Production
+      - Staging
+      - Development
+    ConstraintDescription: Must be one of Production, Staging, or Development
+
+Resources:
+  AWSApplicationMigrationConnectorSharingRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub 'AWSApplicationMigrationConnectorSharingRole_${OperationsAccountId}'
+      Description: >-
+        Allows the Operations Account to manage MGN connector sharing operations
+        in this member account via cross-account role assumption.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${OperationsAccountId}:root'
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AWSApplicationMigrationAgentInstallationPolicy'
+      Tags:
+        - Key: Project
+          Value: MGN-Organization-Deployment
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+Outputs:
+  ConnectorSharingRoleArn:
+    Description: !Sub 'ARN of the AWSApplicationMigrationConnectorSharingRole deployed in member account ${AWS::AccountId}'
+    Value: !GetAtt AWSApplicationMigrationConnectorSharingRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ConnectorSharingRoleArn'

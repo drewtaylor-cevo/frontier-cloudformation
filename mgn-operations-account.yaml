@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Operations Account template for MGN connector installer and management roles.
+  Deploys the MGNConnectorInstallerRole and AWSApplicationMigrationConnectorManagementRole
+  to enable MGN connector creation and cross-account migration management.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Configuration
+        Parameters:
+          - TrustedPrincipalArn
+          - OrganizationId
+      - Label:
+          default: Optional Settings
+        Parameters:
+          - S3LogsBucketName
+      - Label:
+          default: Tagging
+        Parameters:
+          - Environment
+    ParameterLabels:
+      TrustedPrincipalArn:
+        default: Trusted Principal ARN
+      OrganizationId:
+        default: AWS Organization ID
+      S3LogsBucketName:
+        default: S3 Logs Bucket Name
+      Environment:
+        default: Environment Name
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: IAM principal ARN allowed to assume the MGN Connector Installer Role
+    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::\d{12}:(root|user\/[\w+=,.@-]+|role\/[\w+=,.@-]+)$'
+    ConstraintDescription: Must be a valid IAM principal ARN (root, user, or role)
+
+  OrganizationId:
+    Type: String
+    Description: AWS Organizations ID used to restrict cross-account role assumption to accounts within your Organization.
+    AllowedPattern: '^o-[a-z0-9]{10,32}$'
+    ConstraintDescription: Must be a valid AWS Organizations ID (e.g., o-a1b2c3d4e5)
+
+  S3LogsBucketName:
+    Type: String
+    Description: Optional S3 bucket name for MGN connector logs. Leave empty to disable log delivery.
+    Default: ''
+    ConstraintDescription: Must be a valid S3 bucket name or left empty to disable log delivery
+
+  Environment:
+    Type: String
+    Description: Environment tag value applied to all resources
+    Default: Production
+    AllowedValues:
+      - Production
+      - Staging
+      - Development
+    ConstraintDescription: Must be one of Production, Staging, or Development
+
+Conditions:
+  HasS3LogsBucket:
+    !Not [!Equals [!Ref S3LogsBucketName, '']]
+
+Resources:
+  MGNConnectorInstallerRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: MGNConnectorInstallerRole
+      Description: Allows a trusted principal to create and tag MGN connectors
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MGNConnectorInstallerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowCreateConnector
+                Effect: Allow
+                Action:
+                  - mgn:CreateConnector
+                Resource: !Sub 'arn:${AWS::Partition}:mgn:*:*:connector/*'
+              - Sid: AllowTagOnCreate
+                Effect: Allow
+                Action:
+                  - mgn:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:mgn:*:*:connector/*'
+                Condition:
+                  StringEquals:
+                    mgn:CreateAction: CreateConnector
+      Tags:
+        - Key: Project
+          Value: MGN-Organization-Deployment
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  AWSApplicationMigrationConnectorManagementRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: AWSApplicationMigrationConnectorManagementRole
+      Description: >-
+        Allows AWS Systems Manager to manage MGN connector operations including
+        logging, artifact retrieval, cross-account sharing, and secrets access.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ssm.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: MGNConnectorManagementPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AllowCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                # Exception: logs:DescribeLogGroups does not support resource-level permissions per AWS documentation;
+                # connector may create log groups dynamically across regions requiring broad log-group ARN pattern
+                Resource: !Sub 'arn:${AWS::Partition}:logs:*:*:log-group:*'
+              - Sid: AllowS3GetMGNArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::aws-application-migration-service-${AWS::Region}/*
+              - !If
+                - HasS3LogsBucket
+                - Sid: AllowS3PutLogs
+                  Effect: Allow
+                  Action:
+                    - s3:PutObject
+                  Resource: !Sub arn:${AWS::Partition}:s3:::${S3LogsBucketName}/*
+                - !Ref AWS::NoValue
+              - Sid: AllowAssumeConnectorSharingRole
+                Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource: !Sub arn:${AWS::Partition}:iam::*:role/AWSApplicationMigrationConnectorSharingRole_${AWS::AccountId}
+                Condition:
+                  StringEquals:
+                    aws:ResourceOrgID: !Ref OrganizationId
+              - Sid: AllowGetManagedSecrets
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                # Exception: MGN-managed secrets are created dynamically with unpredictable ARNs;
+                # access is restricted by aws:ResourceTag condition instead of resource-level scoping
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/AWSApplicationMigrationServiceManaged: 'true'
+      Tags:
+        - Key: Project
+          Value: MGN-Organization-Deployment
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+Outputs:
+  ConnectorInstallerRoleArn:
+    Description: !Sub 'ARN of the MGN Connector Installer Role in operations account ${AWS::AccountId}'
+    Value: !GetAtt MGNConnectorInstallerRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ConnectorInstallerRoleArn'
+
+  ConnectorManagementRoleArn:
+    Description: !Sub 'ARN of the MGN Connector Management Role in operations account ${AWS::AccountId}'
+    Value: !GetAtt AWSApplicationMigrationConnectorManagementRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ConnectorManagementRoleArn'
